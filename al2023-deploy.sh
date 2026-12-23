@@ -2,13 +2,13 @@
 # Amazon Linux 2023 · kernel 6.18 · x86_64。用 build.sh 从模块重建，部署仅复制生成文件。
 set +x +v
 set -Eeuo pipefail
-# MySQL 本机 root 密码填在下方单引号内。12–128 位，含大小写、数字、符号。密码含单引号请留空，按提示输入。
+# MySQL 本机 root 密码填在下方单引号内。12–128 位，含大小写字母和数字，符号可选。含单引号请留空，按提示输入。
 if [[ -z ${MYSQL_ROOT_PASSWORD:-} ]]; then
-    MYSQL_ROOT_PASSWORD='gae7SvGAiIc35KiH'
+    MYSQL_ROOT_PASSWORD=''
 fi
 # Redis default 密码填在下方单引号内。16–256 位，不含空格。密码含单引号请留空，按提示输入。
 if [[ -z ${REDIS_PASSWORD:-} ]]; then
-    REDIS_PASSWORD='rlfg04eIFR2F80T7'
+    REDIS_PASSWORD=''
 fi
 # 填入密码的脚本请仅限本人读取，不要分享、上传或提交到仓库。
 CDN_ORIGIN_KEY=${CDN_ORIGIN_KEY-}
@@ -894,8 +894,8 @@ nginx_install() {
 mysql_validate_secret() {
     [[ ${MYSQL_ROOT_PASSWORD-} =~ ^[[:graph:]]{12,128}$ &&
        $MYSQL_ROOT_PASSWORD =~ [A-Z] && $MYSQL_ROOT_PASSWORD =~ [a-z] &&
-       $MYSQL_ROOT_PASSWORD =~ [0-9] && $MYSQL_ROOT_PASSWORD =~ [[:punct:]] ]] ||
-        die 'MYSQL_ROOT_PASSWORD 需要 12 至 128 位可见 ASCII 字符，含大小写字母、数字、符号，不含空格'
+       $MYSQL_ROOT_PASSWORD =~ [0-9] ]] ||
+        die 'MYSQL_ROOT_PASSWORD 需要 12 至 128 位可见 ASCII 字符，含大小写字母和数字，符号可选，不含空格'
 }
 
 mysql_render() {
@@ -1003,8 +1003,23 @@ mysql_install_rpm() {
     [[ $(rpm -q --qf '%{VERSION}' mysql-community-server) == 8.4.* ]] || die 'MySQL 服务端版本不符'
 }
 
+# 首次登录只能修改本机 root 的过期口令。SQL 字符串与客户端配置的转义规则不同。
+mysql_set_initial_password() {
+    local mysql_pass
+    mysql_pass=${MYSQL_ROOT_PASSWORD//\\/\\\\}
+    mysql_pass=${mysql_pass//\'/\'\'}
+    if ! printf "ALTER USER 'root'@'localhost' IDENTIFIED BY '%s';\n" "$mysql_pass" |
+        mysql_socket_client --connect-expired-password >/dev/null 2>"$WORK/mysql-init.err"; then
+        # 日志只报告错误类别，不回显 SQL、临时密码或客户端原始输出。
+        if grep -Eq '^ERROR 1819([[:space:]]|$)' "$WORK/mysql-init.err"; then
+            die 'MySQL 服务器密码策略拒绝初始密码（1819），请按服务器策略设置密码。数据已初始化，请勿删除数据目录或重复初始化'
+        fi
+        die '本机 root 初始口令设置失败，保留现有数据，请检查本地日志'
+    fi
+}
+
 mysql_install() {
-    local mysql_pool mysql_temp mysql_pass
+    local mysql_pool mysql_temp
     mysql_validate_secret
     if managed mysql; then
         mysql_check
@@ -1057,13 +1072,7 @@ MYSQL_UNIT
     mysql_client_file "$mysql_temp"
     unset mysql_temp
     enable_services mysqld.service
-    # 首次登录只能修改本机 root 的过期口令。SQL 字符串与客户端配置的转义规则不同。
-    mysql_pass=${MYSQL_ROOT_PASSWORD//\\/\\\\}
-    mysql_pass=${mysql_pass//\'/\'\'}
-    printf "ALTER USER 'root'@'localhost' IDENTIFIED BY '%s';\n" "$mysql_pass" |
-        mysql_socket_client --connect-expired-password >/dev/null 2>&1 ||
-        die '本机 root 初始口令设置失败，保留现有数据，请检查口令策略和本地日志'
-    unset mysql_pass
+    mysql_set_initial_password
     mysql_check
     audit mysql_initialized ok
 }
@@ -1793,7 +1802,7 @@ CDN_ORIGIN_KEY=
 MYSQL_PORT=32060
 # 两个数据库默认监听全部 IPv4 接口。仅允许应用服务器访问对应 TCP 端口。
 MYSQL_BIND=0.0.0.0
-# MySQL 本机 root 初始密码，12–128 位可见 ASCII，含大小写、数字和符号，不含空格。
+# MySQL 本机 root 初始密码，12–128 位可见 ASCII，含大小写字母和数字，符号可选，不含空格。
 MYSQL_ROOT_PASSWORD=
 REDIS_BIND=0.0.0.0
 # Redis default 初始密码，16–256 位可见 ASCII，不含空格。改此文件不会自动轮换已装服务的密码。
