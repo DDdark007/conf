@@ -4,11 +4,11 @@ set +x +v
 set -Eeuo pipefail
 # MySQL 本机 root 密码填在下方单引号内。12–128 位，含大小写字母和数字，符号可选。含单引号请留空，按提示输入。
 if [[ -z ${MYSQL_ROOT_PASSWORD:-} ]]; then
-    MYSQL_ROOT_PASSWORD=''
+    MYSQL_ROOT_PASSWORD='gae7SvGAiIc35KiH'
 fi
 # Redis default 密码填在下方单引号内。16–256 位，不含空格。密码含单引号请留空，按提示输入。
 if [[ -z ${REDIS_PASSWORD:-} ]]; then
-    REDIS_PASSWORD=''
+    REDIS_PASSWORD='rlfg04eIFR2F80T7'
 fi
 # 填入密码的脚本请仅限本人读取，不要分享、上传或提交到仓库。
 CDN_ORIGIN_KEY=${CDN_ORIGIN_KEY-}
