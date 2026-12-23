@@ -2,13 +2,13 @@
 # Amazon Linux 2023 · kernel 6.18 · x86_64。用 build.sh 从模块重建，部署仅复制生成文件。
 set +x +v
 set -Eeuo pipefail
-# MySQL 本机 root 密码填在下方单引号内。12–128 位，含大小写字母和数字，符号可选。含单引号请留空，按提示输入。
+# MySQL root 密码填在下方单引号内。12–128 位，含大小写字母和数字，符号可选。含单引号请留空，按提示输入。
 if [[ -z ${MYSQL_ROOT_PASSWORD:-} ]]; then
-    MYSQL_ROOT_PASSWORD='gae7SvGAiIc35KiH'
+    MYSQL_ROOT_PASSWORD=''
 fi
 # Redis default 密码填在下方单引号内。16–256 位，不含空格。密码含单引号请留空，按提示输入。
 if [[ -z ${REDIS_PASSWORD:-} ]]; then
-    REDIS_PASSWORD='rlfg04eIFR2F80T7'
+    REDIS_PASSWORD=''
 fi
 # 填入密码的脚本请仅限本人读取，不要分享、上传或提交到仓库。
 CDN_ORIGIN_KEY=${CDN_ORIGIN_KEY-}
@@ -24,17 +24,19 @@ AGENT_DOMAIN=${AGENT_DOMAIN:-agent.agent.com}
 H5_DOMAINS=${H5_DOMAINS:-test.com}
 IP_MODE=${IP_MODE:-compat}
 MYSQL_PORT=${MYSQL_PORT:-32060}
+MYSQL_ROOT_HOST=${MYSQL_ROOT_HOST:-%}
 # 默认监听所有 IPv4 接口。请在安全组中仅允许应用服务器访问数据库端口。
 MYSQL_BIND=${MYSQL_BIND:-0.0.0.0}
 REDIS_BIND=${REDIS_BIND:-0.0.0.0}
-ES_EXPOSE=${ES_EXPOSE:-0}
+ES_EXPOSE=${ES_EXPOSE:-1}
+ES_CORS=${ES_CORS:-0}
 MQ_IP=${MQ_IP:-auto}
-MQ_NAMESRV_EXTERNAL=${MQ_NAMESRV_EXTERNAL:-0}
+MQ_NAMESRV_EXTERNAL=${MQ_NAMESRV_EXTERNAL:-1}
 MQ_AUTO_CREATE=${MQ_AUTO_CREATE:-true}
 NODE_EXPORTER_BIND=${NODE_EXPORTER_BIND:-auto}
 NODE_EXPORTER_PORT=${NODE_EXPORTER_PORT:-9100}
 REQUIRE_DATA_MOUNT=${REQUIRE_DATA_MOUNT:-0}
-WORK= AUDIT_FILE= component=preflight action=install selected= config= destination=
+WORK= AUDIT_FILE= BACKUP_DIR= component=preflight action=install selected= config= destination=
 die() { printf '[停止] %s\n' "$*" >&2; exit 1; }
 
 audit() {
@@ -76,7 +78,7 @@ PY
         case $line in MYSQL_ROOT_PASSWORD=|REDIS_PASSWORD=) continue ;; esac
         case $key in
             ADMIN_DOMAIN|AGENT_DOMAIN|H5_DOMAINS|IP_MODE|CDN_ORIGIN_KEY|MYSQL_ROOT_PASSWORD|MYSQL_BIND|MYSQL_PORT|\
-            REDIS_BIND|REDIS_PASSWORD|ES_EXPOSE|MQ_IP|MQ_NAMESRV_EXTERNAL|MQ_AUTO_CREATE|\
+            REDIS_BIND|REDIS_PASSWORD|MYSQL_ROOT_HOST|ES_EXPOSE|ES_CORS|MQ_IP|MQ_NAMESRV_EXTERNAL|MQ_AUTO_CREATE|\
             NODE_EXPORTER_BIND|NODE_EXPORTER_PORT|REQUIRE_DATA_MOUNT)
                 printf -v "$key" '%s' "${line#*=}" ;;
             *) die '配置中存在未支持的字段' ;;
@@ -96,7 +98,7 @@ except ValueError:
     sys.exit(1)
 sys.exit(not any(address in IPv4Network(block) for block in ("10.0.0.0/8","172.16.0.0/12","192.168.0.0/16")))
 PY
-    if [[ $action == install || $action == check ]]; then
+    if [[ $action == install || $action == check || $action == reconfigure ]]; then
         ip -o -4 addr show | awk -v a="$1" '{split($4,ip,"/"); if (ip[1]==a) ok=1} END{exit !ok}' ||
             die '指定的地址不在本机，不能绑定'
     fi
@@ -113,10 +115,10 @@ valid_secret() {
 
 validate_component() {
     local real=0 nic
-    if [[ $action == install || $action == check ]]; then real=1; fi
+    if [[ $action == install || $action == check || $action == reconfigure ]]; then real=1; fi
     case $component in
         nginx)
-            if [[ $action != check ]]; then
+            if [[ $action != check && $action != reconfigure ]]; then
                 if [[ $IP_MODE == cdn && $action == install ]]; then valid_secret CDN_ORIGIN_KEY; fi
                 nginx_validate
                 if [[ $IP_MODE == compat ]]; then
@@ -124,13 +126,15 @@ validate_component() {
                 fi
             fi ;;
         mysql)
+            [[ $MYSQL_ROOT_HOST == '%' || $MYSQL_ROOT_HOST == localhost ]] || die 'MYSQL_ROOT_HOST 仅支持 % 或 localhost'
             [[ $MYSQL_BIND == 0.0.0.0 ]] || local_ip "$MYSQL_BIND"
             [[ $MYSQL_PORT =~ ^[1-9][0-9]{0,4}$ ]] && (( MYSQL_PORT <= 65535 )) || die 'MYSQL_PORT 需为 1–65535'
             if (( real )); then valid_secret MYSQL_ROOT_PASSWORD; mysql_validate_secret; fi ;;
         redis)
             [[ $REDIS_BIND == 0.0.0.0 ]] || local_ip "$REDIS_BIND"
             if (( real )); then valid_secret REDIS_PASSWORD; redis_validate_secret; fi ;;
-        es) [[ $ES_EXPOSE == 0 || $ES_EXPOSE == 1 ]] || die 'ES_EXPOSE 仅允许 0 或 1' ;;
+        es) [[ $ES_EXPOSE == 0 || $ES_EXPOSE == 1 ]] || die 'ES_EXPOSE 仅允许 0 或 1'
+            [[ $ES_CORS == 0 || $ES_CORS == 1 ]] || die 'ES_CORS 仅允许 0 或 1' ;;
         rocketmq)
             [[ $MQ_AUTO_CREATE == true || $MQ_AUTO_CREATE == false ]] || die 'MQ_AUTO_CREATE 仅允许 true 或 false'
             [[ $MQ_NAMESRV_EXTERNAL == 0 || $MQ_NAMESRV_EXTERNAL == 1 ]] || die 'MQ_NAMESRV_EXTERNAL 仅允许 0 或 1'
@@ -158,6 +162,54 @@ check_parent() {
     while [[ ! -e $path ]]; do path=${path%/*}; [[ $path ]] || path=/; done
     [[ -d $path && $(stat -c %u -- "$path") == 0 && -z $(find "$path" -maxdepth 0 -perm /022 -print) ]] ||
         die "目录需归属 root 且不允许其他用户写入 $path"
+}
+
+# 只有显式 --reconfigure 才备份和替换受管配置，备份目录仅 root 可读。
+config_target() {
+    case $1 in
+        /etc/elasticsearch/elasticsearch.yml|/etc/kibana/kibana.yml|/etc/elasticsearch/jvm.options|\
+        /etc/elasticsearch/jvm.options.d/al2023.options|/usr/local/rocketmq/conf/namesrv.conf|\
+        /etc/systemd/system/rocketmq-namesrv.service) ;;
+        *) die '配置路径不在允许清单' ;;
+    esac
+    [[ $action == reconfigure && -f $1 && ! -L $1 && $(realpath -e -- "$1") == "$1" &&
+       $(stat -c %u:%h -- "$1") == 0:1 ]] || die "受管配置路径或属主异常 $1"
+    check_parent "${1%/*}"
+}
+
+backup_config() {
+    local path=$1
+    config_target "$path"
+    if [[ -z $BACKUP_DIR ]]; then
+        BACKUP_DIR=$(mktemp -d "$STATE/backup-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXXXX")
+        printf '本次配置备份目录 %s\n' "$BACKUP_DIR" >&2
+        audit "${BACKUP_DIR##*/}" ok
+    fi
+    [[ ! -e $BACKUP_DIR$path ]] || die "本轮已备份 $path"
+    mkdir -p -m 0700 -- "$BACKUP_DIR${path%/*}"
+    cp -p -- "$path" "$BACKUP_DIR$path"
+    audit backup_config ok
+}
+
+replace_config() {
+    local path=$1 source tmp
+    (config_target "$path") || return 1
+    [[ $BACKUP_DIR == "$STATE"/backup-* && -f $BACKUP_DIR$path && ! -L $BACKUP_DIR$path ]] || return 1
+    source="$WORK/${path##*/}"
+    if [[ ${2-} == restore ]]; then source=$BACKUP_DIR$path; fi
+    [[ -s $source && ! -L $source ]] || return 1
+    # 与目标同一文件系统原子替换，保留原属主和权限。
+    tmp=$(mktemp "$path.XXXXXXXX") || return 1
+    if cp -p -- "$BACKUP_DIR$path" "$tmp" && cat "$source" > "$tmp" && mv -fT -- "$tmp" "$path"; then
+        return 0
+    fi
+    unlink "$tmp" || audit temp_cleanup error
+    return 1
+}
+
+restore_config() {
+    replace_config "$1" restore || return 1
+    audit restore_config ok
 }
 
 fresh_paths() {
@@ -298,6 +350,114 @@ platform() {
     audit platform ok
 }
 
+# AL2023 的 rz/sz 来自 AWS SPAL。复用现有仓库，缺少时不持久添加仓库或导入全局公钥。
+lrzsz_render() {
+    printf '%s\n' 'lrzsz  rz / sz  已安装则复用，缺少时使用 Amazon Linux SPAL'
+}
+
+lrzsz_check() {
+    type -P rz >/dev/null && type -P sz >/dev/null
+}
+
+# 公钥取自 AWS spal-release-2023-5.amzn2023.noarch.rpm，仅导入本次安装的临时 RPM 数据库。
+lrzsz_spal_rpm() {
+    local digest=fb54bae32e1857c5f0b90f1ac98f54160805f2ae5ad1c86995804fece2a2197b
+    local file=lrzsz-0.12.21rc%2B20200308_8cb2a6a-1.8.spal2023.x86_64.rpm
+    local dir="$WORK/lrzsz" sig
+    [[ -d $WORK && ! -L $WORK && $(realpath -- "$WORK") == "$WORK" ]] || return 1
+    mkdir -m 0700 -- "$dir" "$dir/rpmdb" || return 1
+    audit lrzsz_download start
+    curl -q --proto '=https' -fsS --retry 2 --connect-timeout 10 --max-time 90 \
+        -o "$dir/lrzsz.rpm" "https://cdn.amazonlinux.com/al2023/supplemental/blobstore/$digest/$file" || return 1
+    printf '%s  %s\n' "$digest" "$dir/lrzsz.rpm" | sha256sum -c - || return 1
+    cat > "$dir/spal.asc" <<'SPAL_KEY' || return 1
+-----BEGIN PGP PUBLIC KEY BLOCK-----
+Comment: 2ACC 8D68 2540 DB87 CC3C  A2EE 89B0 1E27 10C8 1A08
+Comment: Amazon Linux amazon-linux@amazon.com
+
+xsFNBGi+8a0BEACXuD0owoKZXWIYjf9JJ/Z0Spt5iwYTLSwp7vLQjppco7YglPYX
+jv91ZJCgIAqa+Oq4Zz/9zXNOKnaAmZmFPguhwElkowCco4SUSsXBj+bHKBGKTkqx
+3Icv7EzsfexPcKHXQ9LUjhK2n1wK/M5crCsEi5QGlqqgsDL7gzO5Xyda5xvp+73M
+gN+Gk1H4fk/tjOY1IEZxM3h3dondOrFMPt+dXVqgs0z9U8LAe84dpzosBb1t8pUo
+9FKWmC7sOpo3wLFaM+5qaVZnZkwcAsYDLWkHdPlKkuAtHowo2Uvqm8i35iPDAeAE
+6DT5MZWV1KtlWAz+7d6gSXoO4V295yHF6BMd/rthlmlIB9w1QAa30An5yZzfYI61
+09NPhCB3GQzUPwL+z3K3fjuOBXNSlH12Um4RuWYC3nsV8K0dCFr9IaHyxrK8iXmP
+ypSfcGeeyfPVHzLe6QiaunFYXial1m/+y8AgaHrrrxhY+0CyEjEvPDU+JJ+XY35F
+dOPx93JOKIAQbmpO5nb6wlKgrElGFNt9E4LsZTcsXekU5agKok1Qwn6+3HR8OTnl
+E7C6sw1sGiGkAVXqXcJ8dEdJp5TNwtgu09GrDapBEEMd+FsnQu2PLkHFaKOnjbpy
+xxTJTiSDG+EWbVuLXB1ICesdC0ESRfBLhN0hJENhZ9Nr/WZKjMbH32Kk6wARAQAB
+zSRBbWF6b24gTGludXggYW1hem9uLWxpbnV4QGFtYXpvbi5jb23Cwb4EEwEKAHIF
+gmjRyoAJEImwHicQyBoIRxQAAAAAAB4AIHNhbHRAbm90YXRpb25zLnNlcXVvaWEt
+cGdwLm9yZz6Ew7/4vQyD0REvqHMNrRF8XRb9A1E/Mp2nfkcUUF6hApsDFiEEKsyN
+aCVA24fMPKLuibAeJxDIGggAAFHiD/sE87LDK1uin2AM6TvqESDDPAoDb6OuAuFo
+XTGnMswDCnI5DgQOx+HPwPnFu6YmF1CJDcPFeseU0p4nMK3qYNH52FFMk4T2GLRz
+4hJGz+utrqsx/uwZ2r9W9sVudvCVaTGr4rn2jF1WxmcJ4tRksVm9NiAq4lPqG92C
+rJ1DpHGj+6VPAXJMvMZi8W6QkyHEjAAhXuLduEuAWbBtdfCggrq7sCJMxYB4OFIR
+UfKSc5nnjBoBTgtl752WgTtnGdoeSS7rk3bqftYEmPBHg+fSxvYVNlzygK63cefI
+WEeg6r9cSNdCS+Qvx57yHJ8hdM6cIsOOmk6fbbhHJt6g2Ei7lj+/+sIal6pmsXIB
+EHUG1AvelQORzLVVC3mCoy3P6C9SPsxZQVylbO9rkpPI0LCPr5q9vi4qaHrZ5eQr
+tVFhB3ptieaL3/SZiXXcd9H7hpj59c+oyEMz105Gg7CN9VMfx/JKl5lnLx5lx8Re
+z29Kv5nlZIb+4CSXwQJE6d7Xe2aXxhmb39Ct+X6uF6Cwa5f2tRoO22Db960L63IJ
+Eh16TpyepZqgQTDk6y3LwkMMp050hWRpdPqU6A925Mp9Q7k7oRhrXbQry5QD4yO/
+jcz5JKX50oKCg5wOjh0bC+pru47Y/XTPIuyznzSSmfEPaH5O73U6vs5+MZPpuwEF
+844rl3to+g==
+=ud5P
+-----END PGP PUBLIC KEY BLOCK-----
+SPAL_KEY
+    rpm --dbpath "$dir/rpmdb" --initdb || return 1
+    rpmkeys --dbpath "$dir/rpmdb" --import "$dir/spal.asc" || return 1
+    sig=$(rpmkeys --dbpath "$dir/rpmdb" --checksig --verbose "$dir/lrzsz.rpm") || return 1
+    grep -Eqi 'Signature, key ID [[:xdigit:]]*10c81a08: OK' <<<"$sig" || return 1
+    audit lrzsz_verified ok
+    dnf -qy --disablerepo='*' install "$dir/lrzsz.rpm"
+}
+
+lrzsz_install() {
+    local component=lrzsz
+    if lrzsz_check; then audit lrzsz_existing skip; return 0; fi
+    audit lrzsz_install start
+    if rpm -q spal-release >/dev/null 2>&1; then
+        dnf -qy --repo=amazonlinux --repo=amazonlinux-spal --setopt=amazonlinux.gpgcheck=1 \
+            --setopt=amazonlinux-spal.gpgcheck=1 install lrzsz
+    else
+        lrzsz_spal_rpm
+    fi && lrzsz_check && { audit lrzsz_install ok; return 0; }
+    audit lrzsz_install error
+    printf '%s\n' '[警告] lrzsz 安装或 rz/sz 检查失败，请核对 AWS SPAL、cdn.amazonlinux.com 和 dnf 日志。' >&2
+    return 1
+}
+
+# /usr/bin 在 AL2023 的交互式 shell、sudo 和定时任务 PATH 中均可用。
+nginx_command_check() {
+    local binary="$NGX_HOME/sbin/nginx" cmd
+    hash -r
+    cmd=$(type -P nginx) || die 'nginx 命令不在 PATH，请执行 --reconfigure nginx'
+    [[ -x $binary && ! -L $binary && -L /usr/bin/nginx &&
+       /usr/bin/nginx -ef $binary && $cmd -ef $binary ]] ||
+        die 'nginx 命令未指向本次安装，请检查 /usr/bin/nginx 和 PATH'
+}
+
+nginx_command_install() {
+    local binary="$NGX_HOME/sbin/nginx" cmd
+    check_parent "$NGX_HOME/sbin"
+    [[ -f $binary && -x $binary && ! -L $binary && $(stat -c %u:%a "$binary") =~ ^0:[57][0145][0145]$ ]] ||
+        die 'Nginx 程序路径或权限不安全'
+    cmd=$(type -P nginx || true)
+    [[ -z $cmd || $cmd -ef $binary ]] || die "已有其他 nginx 命令 $cmd，保留原文件"
+    if [[ ! -L /usr/bin/nginx && ! -e /usr/bin/nginx ]]; then
+        audit nginx_link start
+        ln -sT -- "$binary" /usr/bin/nginx
+    fi
+    nginx_command_check
+    audit nginx_link ok
+}
+
+nginx_reconfigure() {
+    nginx_service_check
+    nginx_command_install
+    nginx_rotation_install
+    nginx_check
+}
 # Nginx 与原包使用同一源码、摘要、编译模块和容量参数。
 readonly NGX_VERSION=1.30.9
 readonly NGX_SHA256=ac9d2bdee6da1f98e12eedf25775048dab2ca2253a4979f54f0402eaaf414039
@@ -794,6 +954,240 @@ WantedBy=multi-user.target
 UNIT
 }
 
+# 由 nginx 账号处理自己的六个日志，不运行来自日志目录的程序，也不信任可写的 nginx.pid。
+nginx_rotation_script() {
+    cat <<'ROTATE'
+#!/bin/bash
+set -euo pipefail
+umask 027
+export PATH=/usr/bin:/bin LC_ALL=C
+unset CDPATH
+readonly logs=/usr/local/nginx/logs
+readonly keep_days=30
+names=(access admin agent error h5 tcp-access)
+pending=0 moved=0 packed=0 deleted=0 cutoff=
+
+report() {
+    printf '{"time":"%s","event":"nginx_rotate","status":"%s","moved":%d,"compressed":%d,"deleted":%d,"keep_days":%d,"oldest_kept":"%s"}\n' \
+        "$(date -u +%FT%TZ)" "$1" "$moved" "$packed" "$deleted" "$keep_days" "$cutoff"
+}
+reopen() {
+    [[ $(systemctl show -p MainPID --value nginx.service) == "$pid" ]] && kill -USR1 "$pid"
+}
+finish() {
+    local rc=$?
+    # 部分重命名后出错也需要通知 master，避免继续向归档写入。
+    if (( pending )); then reopen || rc=1; fi
+    if (( rc )); then report error >&2; fi
+    exit "$rc"
+}
+regular() {
+    [[ -f $1 && ! -L $1 && -O $1 && -n $(find "$1" -maxdepth 0 -links 1 -print) ]]
+}
+trap finish EXIT
+(( EUID != 0 && $# == 0 ))
+cd -P "$logs"
+[[ $PWD == "$logs" && -O . ]]
+exec 9< .
+flock -n -E 75 9 || { rc=$?; if (( rc == 75 )); then report busy; exit 0; fi; exit "$rc"; }
+day=$(date -d yesterday +%F)
+[[ $day =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]
+# 昨天算第 1 天，保留至第 30 天。对本地日期用 UTC 做日历减法，避免夏令时影响。
+cutoff=$(date -u -d "$day $((keep_days-1)) days ago" +%F)
+[[ $cutoff =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ && $cutoff < $day ]]
+pid=$(systemctl show -p MainPID --value nginx.service)
+[[ $pid =~ ^[1-9][0-9]{0,8}$ && $pid != 1 ]]
+kill -0 "$pid"
+if [[ ! -e archive && ! -L archive ]]; then mkdir -m 0750 archive; fi
+[[ -d archive && ! -L archive && -O archive ]]
+
+# 所有源文件先做检查。只允许同文件系统内重命名，重跑不会覆盖当天归档。
+for name in "${names[@]}"; do
+    src=$name.log old=archive/$name.log-$day
+    if [[ -e $src || -L $src ]]; then regular "$src"; fi
+    if [[ -e $old || -L $old ]]; then regular "$old"; fi
+    [[ ! -e $old.gz && ! -L $old.gz ]]
+done
+[[ $(stat -c %d .) == "$(stat -c %d archive)" ]]
+for name in "${names[@]}"; do
+    src=$name.log old=archive/$name.log-$day
+    if [[ -e $old ]]; then
+        if [[ ! -e $src ]]; then pending=1; fi
+    elif [[ -e $src ]]; then
+        pending=1
+        mv -nT -- "$src" "$old"
+        [[ ! -e $src ]]
+        moved=$((moved+1))
+    fi
+done
+if (( pending )); then
+    reopen
+    pending=0
+    for name in "${names[@]}"; do
+        [[ -e archive/$name.log-$day ]] || continue
+        for (( i=0; i<100; i++ )); do
+            if [[ -f $name.log ]]; then break; fi
+            sleep 0.1
+        done
+        regular "$name.log"
+    done
+fi
+
+# 仅在归档目录中处理六类合法日期文件，过期与否按文件名判断，忽略修改时间。
+cd -P archive
+[[ $PWD == "$logs/archive" && -O . ]]
+shopt -s nullglob
+for name in "${names[@]}"; do
+    for old in "$name".log-????-??-?? "$name".log-????-??-??.gz; do
+        stamp=${old#"$name".log-}
+        stamp=${stamp%.gz}
+        [[ $stamp =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ && $stamp < $day ]] || continue
+        [[ $stamp < $cutoff || $old != *.gz ]] || continue
+        [[ $stamp != 0000-* && $(date -u -d "$stamp" +%F 2>/dev/null) == "$stamp" ]] || continue
+        regular "$old" || continue
+        if [[ $stamp < $cutoff ]]; then
+            unlink "$old"
+            deleted=$((deleted+1))
+            printf '{"time":"%s","event":"nginx_archive_delete","file":"%s","status":"ok"}\n' "$(date -u +%FT%TZ)" "$old"
+        else
+            # 延后一轮压缩，给仍在刷新缓冲区的 worker 留出时间。
+            [[ ! -e $old.gz && ! -L $old.gz ]]
+            gzip -1 -- "$old"
+            packed=$((packed+1))
+        fi
+    done
+done
+report ok
+ROTATE
+}
+
+nginx_rotation_service() {
+    cat <<'UNIT'
+[Unit]
+Description=Rotate local Nginx logs without restarting workers
+After=nginx.service
+
+[Service]
+Type=oneshot
+User=nginx
+Group=nginx
+ExecStart=/usr/local/sbin/omp-nginx-rotate
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/usr/local/nginx/logs
+UNIT
+}
+
+nginx_rotation_timer() {
+    cat <<'UNIT'
+[Unit]
+Description=Rotate Nginx logs at local midnight
+
+[Timer]
+OnCalendar=*-*-* 00:00:00
+AccuracySec=1s
+Persistent=true
+Unit=omp-nginx-rotate.service
+
+[Install]
+WantedBy=timers.target
+UNIT
+}
+
+nginx_rotation_render() {
+    printf '# /usr/local/sbin/omp-nginx-rotate\n'
+    nginx_rotation_script
+    printf '\n# /etc/systemd/system/omp-nginx-rotate.service\n'
+    nginx_rotation_service
+    printf '\n# /etc/systemd/system/omp-nginx-rotate.timer\n'
+    nginx_rotation_timer
+}
+
+# 只升级本套脚本发布过的无清理版本。用户改动的脚本和单元文件不自动覆盖。
+nginx_rotation_upgrade() {
+    local mode=$1 dst=$2 tmp backup="$STATE/omp-nginx-rotate.legacy.bak"
+    local legacy=012a5e125b36d1cf70f16e9f487f09251884d879b9d36e9edee1f55160bd1b57
+    [[ $(sha256sum "$dst" | awk '{print $1}') == "$legacy" ]] ||
+        die "日志切割脚本已自定义，保留原文件 $dst"
+    [[ $mode != check ]] || die '日志切割脚本缺少 30 天清理规则，请执行 --reconfigure nginx'
+    if [[ -e $backup || -L $backup ]]; then
+        [[ -f $backup && ! -L $backup && $(stat -c '%u:%a:%h' "$backup") == 0:600:1 &&
+           $(sha256sum "$backup" | awk '{print $1}') == "$legacy" ]] || die "旧版备份异常 $backup"
+    fi
+    [[ $mode == install ]] || return 0
+    audit nginx_rotation_upgrade start
+    if [[ ! -e $backup ]]; then
+        install -o root -g root -m 0600 "$dst" "$backup"
+        audit nginx_rotation_backup ok
+    fi
+    tmp=$(mktemp "$dst.XXXXXXXX")
+    if nginx_rotation_script > "$tmp" && bash -n "$tmp" && chmod 0755 "$tmp" && mv -fT -- "$tmp" "$dst"; then
+        audit nginx_rotation_upgrade ok
+    else
+        unlink "$tmp" || audit temp_cleanup error
+        die '日志切割脚本升级失败，保留原脚本'
+    fi
+}
+
+nginx_rotation_files() {
+    local mode=$1 kind dst perm tmp
+    for kind in script service timer; do
+        if [[ $kind == script ]]; then
+            dst=/usr/local/sbin/omp-nginx-rotate
+            perm=755
+        else
+            dst=/etc/systemd/system/omp-nginx-rotate.$kind
+            perm=644
+        fi
+        check_parent "${dst%/*}"
+        if [[ -e $dst || -L $dst ]]; then
+            [[ -f $dst && ! -L $dst && $(stat -c '%u:%a:%h' "$dst") == "0:$perm:1" ]] ||
+                die "日志切割文件路径或权限异常 $dst"
+            if [[ $(<"$dst") != "$(nginx_rotation_"$kind")" ]]; then
+                [[ $kind == script ]] || die "日志切割单元已更改，保留原文件 $dst"
+                nginx_rotation_upgrade "$mode" "$dst"
+            fi
+        elif [[ $mode == install ]]; then
+            tmp=$WORK/omp-nginx-rotate.$kind
+            "nginx_rotation_$kind" > "$tmp"
+            install -o root -g root -m "$perm" "$tmp" "$dst"
+        elif [[ $mode == check ]]; then
+            die "缺少日志切割文件 $dst"
+        fi
+    done
+}
+
+nginx_rotation_check() {
+    nginx_rotation_files check
+    systemctl is-enabled --quiet omp-nginx-rotate.timer &&
+        systemctl is-active --quiet omp-nginx-rotate.timer || die '日志切割定时器未启用或未运行'
+    if systemctl is-failed --quiet omp-nginx-rotate.service; then
+        die '日志切割失败，请检查 journalctl -u omp-nginx-rotate.service'
+    fi
+}
+
+nginx_rotation_install() {
+    local unit path
+    for unit in omp-nginx-rotate.service omp-nginx-rotate.timer; do
+        fresh_paths "/etc/systemd/system/$unit.d"
+        for path in /usr/lib/systemd/system /usr/local/lib/systemd/system /run/systemd/system; do
+            fresh_paths "$path/$unit" "$path/$unit.d"
+        done
+    done
+    nginx_rotation_files preflight
+    audit nginx_rotation start
+    if [[ ! -d /usr/local/sbin ]]; then install -d -m 0755 /usr/local/sbin; fi
+    nginx_rotation_files install
+    enable_services omp-nginx-rotate.timer
+    nginx_rotation_check
+    audit nginx_rotation ok
+}
+
 nginx_render() {
     nginx_validate
     printf '# %s/conf/nginx.conf\n' "$NGX_HOME"
@@ -816,7 +1210,7 @@ nginx_config_test() {
         -- "$NGX_HOME/sbin/nginx" -t -q || die 'Nginx 配置、文件权限或端口检查失败'
 }
 
-nginx_check() {
+nginx_service_check() {
     local version
     version=$("$NGX_HOME/sbin/nginx" -v 2>&1)
     [[ $version == "nginx version: nginx/$NGX_VERSION" ]] || die 'Nginx 版本不符'
@@ -830,12 +1224,20 @@ nginx_check() {
     done
 }
 
+nginx_check() {
+    nginx_service_check
+    nginx_command_check
+    nginx_rotation_check
+}
+
 nginx_install() {
     local unit=/etc/systemd/system/nginx.service src="$WORK/nginx-$NGX_VERSION" jobs temp
     nginx_validate
     command -v systemd-run >/dev/null || die '请安装 systemd-run'
     if managed nginx; then
-        nginx_check
+        nginx_service_check
+        nginx_command_install
+        nginx_rotation_install
         audit nginx_existing skip
         return 0
     fi
@@ -887,10 +1289,12 @@ nginx_install() {
     install -m 0644 "$WORK/nginx.service" "$unit"
     enable_services nginx.service
     wait_ready 10 nginx_ready
-    nginx_check
+    nginx_service_check
+    nginx_command_install
+    nginx_rotation_install
 }
 
-# MySQL 8.4 LTS。仅初始化本次创建的空目录，已有库不执行 ALTER、授权或迁移。
+# MySQL 8.4 LTS。仅新库或显式 --reconfigure 才调整管理员的 Host，保留原密码和授权。
 mysql_validate_secret() {
     [[ ${MYSQL_ROOT_PASSWORD-} =~ ^[[:graph:]]{12,128}$ &&
        $MYSQL_ROOT_PASSWORD =~ [A-Z] && $MYSQL_ROOT_PASSWORD =~ [a-z] &&
@@ -974,7 +1378,8 @@ mysql_socket_client() {
 mysql_ready() {
     local mysql_result
     systemctl is-active --quiet mysqld.service || return 1
-    mysql_result=$(mysql_socket_client --execute="SELECT CURRENT_USER()='root@localhost'
+    [[ $MYSQL_ROOT_HOST == '%' || $MYSQL_ROOT_HOST == localhost ]] || return 1
+    mysql_result=$(mysql_socket_client --execute="SELECT CURRENT_USER()='root@$MYSQL_ROOT_HOST'
         AND VERSION() LIKE '8.4.%' AND @@port=$MYSQL_PORT
         AND @@datadir='/data/datafile/' AND @@require_secure_transport=1" 2>/dev/null) || return 1
     [[ $mysql_result == 1 ]]
@@ -984,7 +1389,54 @@ mysql_check() {
     mysql_validate_secret
     [[ $MYSQL_PORT =~ ^[1-9][0-9]{0,4}$ ]] && (( MYSQL_PORT <= 65535 )) || die 'MYSQL_PORT 不合法'
     mysql_client_file "$MYSQL_ROOT_PASSWORD"
-    mysql_ready || die 'MySQL 本机 socket 认证或版本、端口、数据路径、TLS 设置检查失败，请检查 mysqld.service'
+    mysql_ready || die "MySQL 本机 socket 认证、root@$MYSQL_ROOT_HOST、版本、端口、数据路径或 TLS 检查失败。旧版受管库可用 --reconfigure mysql"
+}
+
+# 只处理当前脚本管理的单一 root，避免账号冲突、匿名账号遮蔽或产生孤立的 DEFINER。
+mysql_preflight_host() {
+    local current refs
+    [[ $MYSQL_ROOT_HOST == '%' || $MYSQL_ROOT_HOST == localhost ]] || die 'MySQL 管理员来源不合法'
+    [[ $MYSQL_PORT =~ ^[1-9][0-9]{0,4}$ ]] && (( MYSQL_PORT <= 65535 )) || die 'MySQL 端口不合法'
+    mysql_client_file "$MYSQL_ROOT_PASSWORD"
+    current=$(mysql_socket_client --execute="SELECT CURRENT_USER()
+        WHERE VERSION() LIKE '8.4.%' AND @@port=$MYSQL_PORT AND @@datadir='/data/datafile/'
+        AND @@require_secure_transport=1 AND @@global.partial_revokes=0
+        AND (SELECT COUNT(*) FROM mysql.user WHERE User IN ('root',''))=1
+        AND EXISTS (SELECT 1 FROM mysql.user WHERE User='root'
+          AND plugin='caching_sha2_password' AND authentication_string <> '' AND account_locked='N')" 2>/dev/null) ||
+        die '本机 MySQL 登录或预检失败，请填写当前 root 密码并核对 socket'
+    case $current in
+        root@localhost) MYSQL_CURRENT_HOST=localhost ;;
+        'root@%') MYSQL_CURRENT_HOST='%' ;;
+        *) die '发现账号冲突、认证方式、版本、数据目录、端口或安全配置不匹配，未改账号' ;;
+    esac
+    if [[ $MYSQL_CURRENT_HOST == "$MYSQL_ROOT_HOST" ]]; then return 0; fi
+    refs=$(mysql_socket_client --execute="SELECT
+        EXISTS(SELECT 1 FROM information_schema.VIEWS WHERE DEFINER=CURRENT_USER()) OR
+        EXISTS(SELECT 1 FROM information_schema.ROUTINES WHERE DEFINER=CURRENT_USER()) OR
+        EXISTS(SELECT 1 FROM information_schema.TRIGGERS WHERE DEFINER=CURRENT_USER()) OR
+        EXISTS(SELECT 1 FROM information_schema.EVENTS WHERE DEFINER=CURRENT_USER())" 2>/dev/null) ||
+        die '无法核对数据库对象的 DEFINER，未改账号'
+    [[ $refs == 0 ]] || die "存在以 root@$MYSQL_CURRENT_HOST 为 DEFINER 的数据库对象，需先迁移这些对象的定义者"
+}
+
+mysql_reconfigure() {
+    mysql_preflight_host
+    if [[ $MYSQL_CURRENT_HOST != "$MYSQL_ROOT_HOST" ]]; then
+        if [[ $MYSQL_ROOT_HOST == '%' ]]; then
+            printf '%s\n' '[警告] root@% 可从任意可达地址认证，请只向可信主机开放 MySQL 端口。' >&2
+            audit mysql_root_remote start
+            mysql_socket_client --execute="RENAME USER 'root'@'localhost' TO 'root'@'%'" ||
+                die 'MySQL 管理员 Host 变更失败，未新建或删除任何账号'
+        else
+            audit mysql_root_local start
+            mysql_socket_client --execute="RENAME USER 'root'@'%' TO 'root'@'localhost'" ||
+                die 'MySQL 管理员 Host 恢复失败'
+        fi
+    fi
+    # 另建 socket 会话，确保账号修改后仍可认证。
+    mysql_check
+    audit mysql_root_verified ok
 }
 
 # 只在本次 dnf 事务启用 Oracle EL9 x86_64 的 8.4 仓库，验证密钥指纹及 RPM 签名。
@@ -1073,13 +1525,13 @@ MYSQL_UNIT
     unset mysql_temp
     enable_services mysqld.service
     mysql_set_initial_password
-    mysql_check
+    mysql_reconfigure
     audit mysql_initialized ok
 }
 
-# Elasticsearch + Kibana 7.14.0。只用于全新单机。关闭认证的历史版本默认仅允许本机访问。
+# Elasticsearch + Kibana 7.14.0 单机。认证关闭时务必先用安全组限制来源。
 es_bind_address() {
-    case ${ES_EXPOSE:-0} in
+    case ${ES_EXPOSE:-1} in
         0) printf '127.0.0.1\n' ;;
         1) printf '0.0.0.0\n' ;;
         *) die 'ES_EXPOSE 仅允许 0 或 1' ;;
@@ -1099,11 +1551,11 @@ bootstrap.memory_lock: true
 discovery.type: single-node
 network.host: "$host"
 http.port: 9200
-transport.host: "127.0.0.1"
+transport.host: "$host"
 transport.port: 9300
 xpack.security.enabled: false
 YAML
-    if [[ $host == 0.0.0.0 ]]; then
+    if [[ ${ES_CORS:-0} == 1 ]]; then
         cat <<'YAML'
 http.cors.enabled: true
 http.cors.allow-origin: "*"
@@ -1115,6 +1567,24 @@ YAML
     # RPM 通常设为 262144。受限主机上直接关闭 mmap，不主动调整外部内核配置。
     if [[ -r /proc/sys/vm/max_map_count ]] && (( $(< /proc/sys/vm/max_map_count) < 262144 )); then
         printf '%s\n' 'node.store.allow_mmap: false'
+    fi
+}
+
+es_jvm_options() {
+    # 堆参数只写主文件。覆盖文件保持 IPv4 栈和历史版本兼容项。
+    printf '%s\n' -Djava.net.preferIPv4Stack=true -Dlog4j2.formatMsgNoLookups=true
+}
+
+es_preflight() {
+    local total
+    total=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
+    [[ $total =~ ^[0-9]+$ ]] && (( total > 4194304 )) || die 'ES 的 4 GiB 固定堆需要更多物理内存，请先扩容'
+    if (( total < 8388608 )); then
+        printf '%s\n' '[警告] 4 GiB 已超过可见物理内存一半，请为 ES、系统和其他服务预留足够内存。' >&2
+    fi
+    if [[ $(es_bind_address) == 0.0.0.0 ]]; then
+        printf '%s\n' '[警告] 当前单机模板关闭认证，9200、9300、5601 将监听所有 IPv4 接口。安全组仅允许必要来源，9300 单机无需对外放行。' >&2
+        audit es_public_bind start
     fi
 }
 
@@ -1134,6 +1604,9 @@ es_render() {
     es_server_yaml || return 1
     printf '%s\n' '---' '# /etc/kibana/kibana.yml'
     es_kibana_yaml
+    printf '%s\n' '---' '# /etc/elasticsearch/jvm.options（仅列出堆参数）' -Xms4g -Xmx4g
+    printf '%s\n' '---' '# /etc/elasticsearch/jvm.options.d/al2023.options'
+    es_jvm_options
 }
 
 # 官方 SHA512 摘要和签名双重验证。使用临时 RPM 数据库，避免永久信任新密钥。
@@ -1175,25 +1648,129 @@ es_ui_ready() {
         jq -e '.version.number == "7.14.0" and (.status.overall.state == "green" or .status.overall.level == "available")' >/dev/null
 }
 
+es_listening() {
+    local host port
+    host=$(es_bind_address) || return 1
+    for port; do
+        ss -H -4 -lnt "sport = :$port" |
+            awk -v h="$host" -v p="$port" '$4 == h ":" p || (h=="0.0.0.0" && $4 == "*:" p) {ok=1} END {exit !ok}' || return 1
+    done
+}
+
+es_node_matches() {
+    systemctl is-active --quiet elasticsearch.service && es_listening 9200 9300 && es_node_ready &&
+        curl -q --noproxy '*' -fs --connect-timeout 2 --max-time 5 \
+            'http://127.0.0.1:9200/_nodes/_local/jvm?filter_path=nodes.*.jvm.mem' |
+        jq -e '[.nodes[].jvm.mem | (.heap_init_in_bytes == 4294967296 and .heap_max_in_bytes == 4294967296)] == [true]' >/dev/null
+}
+
+es_ui_matches() {
+    systemctl is-active --quiet kibana.service && es_listening 5601 && es_ui_ready
+}
+
 es_check() {
-    systemctl is-active --quiet elasticsearch.service && es_node_ready ||
-        die 'ES 健康检查失败，请核对版本、单节点状态、mlockall 和 /data/elasticsearch/log/elasticsearch'
-    systemctl is-active --quiet kibana.service && es_ui_ready ||
-        die 'Kibana 7.14.0 未就绪，请查看 journalctl -u kibana'
+    es_node_matches || die '请核对 ES 9200/9300、4 GiB 堆、内存锁、单节点状态及版本。旧配置需用 --reconfigure es 更新'
+    es_ui_matches || die '请核对 Kibana 7.14.0 的 5601 监听地址、运行状态及 journalctl -u kibana'
+}
+
+# 只替换旧版受管模板中的独立键，不重新生成整份文件。保留注释、CORS、目录及其他业务配置。
+es_stage_config() {
+    python3 -I - "$1" "$2" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+host = sys.argv[2]
+if host not in ("127.0.0.1", "0.0.0.0"):
+    raise SystemExit("监听地址不合法")
+text = path.read_text(encoding="utf-8")
+if path.name == "jvm.options":
+    # 保留发行版注释及其他选项。先删除启用的堆参数，防止重复或二次执行叠加。
+    text = re.sub(r"(?m)^(?:[0-9-]+:)?-Xm[sx].*\n?", "", text)
+    text = "-Xms4g\n-Xmx4g\n" + text
+elif path.name == "al2023.options":
+    flags = r"(?m)^(?:[0-9-]+:)?(?:-Xm[sx]|-Djava\.net\.preferIPv4Stack=).*"
+    for other in path.parent.glob("*.options"):
+        if other == path:
+            continue
+        if other.is_symlink() or not other.is_file() or re.search(flags, other.read_text(encoding="utf-8")):
+            raise SystemExit(f"请先处理冲突的 JVM 选项或异常路径 {other}")
+    text = re.sub(flags + r"\n?", "", text)
+    text = "-Djava.net.preferIPv4Stack=true\n" + text
+else:
+    keys = ["server.host"] if path.name == "kibana.yml" else ["network.host", "transport.host"]
+    if path.name == "elasticsearch.yml":
+        if re.search(r"(?m)^(?:http|network|transport)\.bind_host\s*:", text):
+            raise SystemExit("检测到自定义 bind_host，请先核对监听范围")
+        if re.search(r"(?m)^http\.host\s*:", text):
+            keys.append("http.host")
+    for key in keys:
+        pattern = rf"(?m)^({re.escape(key)}[ \t]*:[ \t]*)[^\s#]+(?=[ \t]*(?:#.*)?$)"
+        text, count = re.subn(pattern, lambda m: m[1] + '"' + host + '"', text)
+        if count != 1:
+            raise SystemExit(f"{key} 缺失、重复或不是受管的单行配置，保留原文件")
+sys.stdout.write(text)
+PY
+}
+
+# 在子 shell 中等待服务，超时后由调用方恢复变更前的文件。
+es_restart_check() (
+    if (( $1 )); then systemctl restart elasticsearch.service || exit 1; fi
+    wait_ready 60 "$3"
+    if (( $2 )); then systemctl restart kibana.service || exit 1; fi
+    wait_ready 90 "$4"
+)
+
+es_reconfigure() {
+    local path host node=0 ui=0 failed=0 restored=1
+    local -a changed=()
+    managed es || die '仅允许调整已受管的 ES 和 Kibana'
+    host=$(es_bind_address) || die 'ES 监听地址配置错误'
+    es_preflight
+    systemctl is-active --quiet elasticsearch.service && systemctl is-active --quiet kibana.service &&
+        es_node_ready && es_ui_ready || die '修改前 ES 或 Kibana 未就绪，未修改配置'
+    for path in /etc/elasticsearch/elasticsearch.yml /etc/elasticsearch/jvm.options /etc/elasticsearch/jvm.options.d/al2023.options /etc/kibana/kibana.yml; do
+        config_target "$path"
+        es_stage_config "$path" "$host" > "$WORK/${path##*/}" || die "无法生成新配置 $path"
+        if cmp -s "$path" "$WORK/${path##*/}"; then continue; else
+            [[ $? == 1 ]] || die "配置对比失败 $path"
+        fi
+        changed+=("$path")
+        if [[ $path == /etc/kibana/* ]]; then ui=1; else node=1; fi
+    done
+    if (( ! node && ! ui )); then
+        es_check
+        audit es_unchanged skip
+        return 0
+    fi
+    for path in "${changed[@]}"; do backup_config "$path"; done
+    audit es_apply start
+    for path in "${changed[@]}"; do
+        if ! replace_config "$path"; then failed=1; break; fi
+    done
+    if (( ! failed )) && es_restart_check "$node" "$ui" es_node_matches es_ui_matches; then
+        audit es_apply ok
+        return 0
+    fi
+    audit es_rollback start
+    for path in "${changed[@]}"; do restore_config "$path" || restored=0; done
+    if (( restored )) && es_restart_check "$node" "$ui" es_node_ready es_ui_ready; then
+        audit es_rollback ok
+        die 'ES 更新失败，已恢复原配置及服务'
+    fi
+    audit es_rollback error
+    die "ES 更新或回滚未通过检查，请立即核对日志及备份 $BACKUP_DIR"
 }
 
 es_install() {
-    local heap host drop=/etc/systemd/system/elasticsearch.service.d
-    host=$(es_bind_address) || die 'ES 监听地址配置错误'
+    local drop=/etc/systemd/system/elasticsearch.service.d
     if managed es; then
         es_check
         audit es_existing skip
         return 0
     fi
-    if [[ $host == 0.0.0.0 ]]; then
-        printf '%s\n' '[警告] ES_EXPOSE=1 将开放未认证的 9200 和 5601 并允许跨域，请先在安全组限制来源，切勿开放公网。' >&2
-        audit es_public_bind start
-    fi
+    es_preflight
     ensure_data
     ensure_free_ports 9200 9300 5601
     fresh_paths /data/elasticsearch /etc/{elasticsearch,kibana} /etc/sysconfig/{elasticsearch,kibana} \
@@ -1222,9 +1799,11 @@ es_install() {
     es_kibana_yaml > "$WORK/kibana.yml"
     install -m 0640 -o root -g elasticsearch "$WORK/elasticsearch.yml" /etc/elasticsearch/elasticsearch.yml
     install -m 0640 -o root -g kibana "$WORK/kibana.yml" /etc/kibana/kibana.yml
-    heap=$(cache_mb 8 4096)
-    if (( heap < 512 )); then heap=512; fi
-    printf -- '-Xms%sm\n-Xmx%sm\n-Dlog4j2.formatMsgNoLookups=true\n' "$heap" "$heap" >"$WORK/heap.options"
+    [[ -f /etc/elasticsearch/jvm.options && ! -L /etc/elasticsearch/jvm.options ]] || die 'ES RPM 缺少 jvm.options'
+    cp -p -- /etc/elasticsearch/jvm.options "$STATE/jvm.options.rpm-default"
+    es_stage_config /etc/elasticsearch/jvm.options "$host" > "$WORK/jvm.options"
+    install -m 0640 -o root -g elasticsearch "$WORK/jvm.options" /etc/elasticsearch/jvm.options
+    es_jvm_options > "$WORK/heap.options"
     install -m 0640 -o root -g elasticsearch "$WORK/heap.options" /etc/elasticsearch/jvm.options.d/al2023.options
     install -d -m 0755 "$drop"
     cat > "$drop/al2023.conf" <<'UNIT'
@@ -1243,9 +1822,9 @@ UNIT
         audit es_cgroup_compat ok
     fi
     enable_services elasticsearch.service
-    wait_ready 60 es_node_ready
+    wait_ready 60 es_node_matches
     enable_services kibana.service
-    wait_ready 90 es_ui_ready
+    wait_ready 90 es_ui_matches
     es_check
 }
 
@@ -1419,16 +1998,14 @@ jdk17_install() {
 }
 
 # RocketMQ 5.1.3 单主模式，沿用 Remoting 客户端，不启用 gRPC Proxy。
-rocketmq_namesrv_ip() {
-    if [[ $MQ_NAMESRV_EXTERNAL == 1 ]]; then printf '%s\n' "$MQ_IP"; else printf '%s\n' 127.0.0.1; fi
+rocketmq_namesrv_bind() {
+    if [[ $MQ_NAMESRV_EXTERNAL == 1 ]]; then printf '%s\n' 0.0.0.0; else printf '%s\n' 127.0.0.1; fi
 }
 
 rocketmq_config() {
-    local ns
-    ns=$(rocketmq_namesrv_ip)
     case $1 in
         namesrv)
-            printf 'bindAddress=%s\nlistenPort=9876\n' "$ns" ;;
+            printf 'bindAddress=%s\nlistenPort=9876\n' "$(rocketmq_namesrv_bind)" ;;
         broker)
             # 5.1.3 从根目录推导 consumequeue、index、checkpoint 和 abort。
             cat <<MQCONF
@@ -1444,7 +2021,7 @@ brokerIP1=$MQ_IP
 brokerIP2=$MQ_IP
 listenPort=10911
 haListenPort=10912
-namesrvAddr=$ns:9876
+namesrvAddr=127.0.0.1:9876
 autoCreateTopicEnable=$MQ_AUTO_CREATE
 storePathRootDir=/data/rocketmq/store
 storePathCommitLog=/data/rocketmq/store/commitlog
@@ -1456,9 +2033,9 @@ MQCONF
 
 # 直接启动官方入口类，使 systemd 跟踪 JVM，避免原脚本固定预分配 4G 和 8G。
 rocketmq_unit() {
-    local role=$1 heap=$2 entry after=network-online.target
+    local role=$1 heap=$2 entry after=network-online.target ipv4=''
     case $role in
-        namesrv) entry=org.apache.rocketmq.namesrv.NamesrvStartup ;;
+        namesrv) entry=org.apache.rocketmq.namesrv.NamesrvStartup; ipv4='Environment=JAVA_TOOL_OPTIONS=-Djava.net.preferIPv4Stack=true' ;;
         broker) entry=org.apache.rocketmq.broker.BrokerStartup; after+=' rocketmq-namesrv.service' ;;
         *) die 'RocketMQ 服务类型无效' ;;
     esac
@@ -1478,6 +2055,7 @@ WorkingDirectory=/usr/local/rocketmq
 Environment=JAVA_HOME=/usr/local/java
 Environment=ROCKETMQ_HOME=/usr/local/rocketmq
 Environment=HOME=/data/rocketmq
+$ipv4
 ExecStart=/usr/local/java/bin/java -server -Xms128m -Xmx${heap}m -XX:MaxDirectMemorySize=${heap}m -XX:+UseG1GC -XX:+ExitOnOutOfMemoryError -Duser.home=/data/rocketmq -Dfile.encoding=UTF-8 -Drocketmq.client.logUseSlf4j=true --add-exports=java.base/sun.nio.ch=ALL-UNNAMED --add-opens=java.base/sun.nio.ch=ALL-UNNAMED --add-opens=java.base/java.nio=ALL-UNNAMED --add-opens=java.base/java.lang=ALL-UNNAMED --add-opens=java.base/java.util=ALL-UNNAMED -Drmq.logback.configurationFile=/usr/local/rocketmq/conf/rmq.$role.logback.xml -cp /usr/local/rocketmq/conf:/usr/local/rocketmq/lib/* $entry -c /usr/local/rocketmq/conf/$role.conf
 Restart=on-failure
 RestartSec=8s
@@ -1512,13 +2090,12 @@ rocketmq_render() {
 }
 
 # 不只检查监听端口。clusterList 只有在 NameServer 已登记且 Broker 响应时才返回活动主节点。
-rocketmq_check() (
-    local base=/usr/local/rocketmq ns
+rocketmq_registered() (
+    local base=/usr/local/rocketmq ns=${1:-127.0.0.1}
     systemctl is-active --quiet rocketmq-namesrv.service || return 1
     systemctl is-active --quiet rocketmq-broker.service || return 1
     # 安装器可能在 /root 运行，切换到服务账号可以访问的工作目录。
     cd -- "$base" || return 1
-    ns=$(rocketmq_namesrv_ip) || return 1
     timeout -k 3s 15s runuser -u rocketmq -- env -i HOME=/data/rocketmq ROCKETMQ_HOME="$base" \
         /usr/local/java/bin/java -Xms32m -Xmx256m -Duser.home=/data/rocketmq \
         --add-opens=java.base/java.nio=ALL-UNNAMED --add-opens=java.base/java.util=ALL-UNNAMED \
@@ -1526,6 +2103,81 @@ rocketmq_check() (
         org.apache.rocketmq.tools.command.MQAdminStartup clusterList -n "$ns:9876" 2>/dev/null |
         awk -v broker="$MQ_IP:10911" '$1=="DefaultCluster" && $2=="broker-a" && $3=="0" && $4==broker && $NF=="true" {ok=1} END {exit !ok}'
 )
+
+rocketmq_check() {
+    local listen
+    listen=$(rocketmq_namesrv_bind)
+    ss -H -4 -lnt 'sport = :9876' | awk -v addr="$listen:9876" '$4==addr || (addr=="0.0.0.0:9876" && $4=="*:9876") {found=1} END{exit !found}' &&
+        rocketmq_registered
+}
+
+# 只改 NameServer 的监听地址和 JVM IPv4 选项，不覆盖 Broker、队列或存储路径。
+rocketmq_stage_config() {
+    local conf=$1 unit=$2 listen
+    listen=$(rocketmq_namesrv_bind)
+    awk -v addr="$listen" '
+        /^bindAddress=/ {$0="bindAddress=" addr; n++}
+        /^listenPort=9876$/ {p++}
+        {print}
+        END {exit n!=1 || p!=1}' "$conf" > "$WORK/namesrv.conf" || die 'NameServer 配置不符合受管模板'
+    awk '
+        /^Environment=JAVA_TOOL_OPTIONS=-Djava[.]net[.]preferIPv4Stack=true$/ {next}
+        /^Environment=.*JAVA_TOOL_OPTIONS/ {bad=1}
+        /^Environment=HOME=\/data\/rocketmq$/ {
+            print; print "Environment=JAVA_TOOL_OPTIONS=-Djava.net.preferIPv4Stack=true"; n++; next
+        }
+        {print}
+        END {exit n!=1 || bad}' "$unit" > "$WORK/rocketmq-namesrv.service" ||
+        die 'NameServer unit 含自定义 JVM 环境或格式异常，请先核对'
+}
+
+rocketmq_restart_check() (
+    systemctl daemon-reload && systemctl restart rocketmq-namesrv.service || exit 1
+    # Broker 每隔一段时间重新注册，等待注册完成后才能判定 NameServer 可用。
+    wait_ready 35 "$@"
+)
+
+rocketmq_reconfigure() {
+    local conf=/usr/local/rocketmq/conf/namesrv.conf unit=/etc/systemd/system/rocketmq-namesrv.service
+    local old=127.0.0.1 path failed=0 restored=1
+    local -a changed=()
+    config_target "$conf"
+    config_target "$unit"
+    if grep -Fxq "bindAddress=$MQ_IP" "$conf"; then old=$MQ_IP; fi
+    rocketmq_registered "$old" || die '更新前 Broker 未注册，请检查 MQ_IP 和服务状态'
+    if [[ $MQ_NAMESRV_EXTERNAL == 0 ]] && ! grep -Fxq 'namesrvAddr=127.0.0.1:9876' /usr/local/rocketmq/conf/broker.conf; then
+        die 'Broker 未使用回环地址，不能直接将 NameServer 限制为本机'
+    fi
+    rocketmq_stage_config "$conf" "$unit"
+    for path in "$conf" "$unit"; do
+        if cmp -s "$path" "$WORK/${path##*/}"; then continue; else
+            [[ $? == 1 ]] || die "配置对比失败 $path"
+        fi
+        changed+=("$path")
+    done
+    if (( ! ${#changed[@]} )); then
+        rocketmq_check || die '请检查 NameServer 9876 监听和 Broker 状态'
+        audit rocketmq_unchanged skip
+        return 0
+    fi
+    for path in "${changed[@]}"; do backup_config "$path"; done
+    audit rocketmq_apply start
+    for path in "${changed[@]}"; do
+        if ! replace_config "$path"; then failed=1; break; fi
+    done
+    if (( ! failed )) && rocketmq_restart_check rocketmq_check; then
+        audit rocketmq_apply ok
+        return 0
+    fi
+    audit rocketmq_rollback start
+    for path in "${changed[@]}"; do restore_config "$path" || restored=0; done
+    if (( restored )) && rocketmq_restart_check rocketmq_registered "$old"; then
+        audit rocketmq_rollback ok
+        die 'NameServer 更新失败，已恢复原配置和注册状态'
+    fi
+    audit rocketmq_rollback error
+    die "NameServer 更新和回滚未通过检查，请核对 $BACKUP_DIR"
+}
 
 rocketmq_install() {
     local base=/usr/local/rocketmq data=/data/rocketmq units=/etc/systemd/system
@@ -1723,11 +2375,14 @@ Amazon Linux 2023 · x86_64 · kernel 6.18
   sudo bash al2023-deploy.sh nginx                  # 安装指定组件
   sudo bash al2023-deploy.sh --env /root/deploy.env mysql redis
   sudo bash al2023-deploy.sh --check nginx          # 实机健康检查
+  sudo bash al2023-deploy.sh --reconfigure all      # 更新已受管的 Nginx、ES、MQ、MySQL
+  sudo bash al2023-deploy.sh --reconfigure nginx    # 补命令软链，更新午夜切割及 30 天清理规则
+  sudo bash al2023-deploy.sh --tools                # 仅补装 rz、sz
   bash al2023-deploy.sh --plan all                  # 查看计划，不安装
   bash al2023-deploy.sh --render es                 # 查看配置样例，不输出凭据
   bash al2023-deploy.sh --export-nginx /绝对路径/新目录
   bash al2023-deploy.sh --example                   # 输出 .env 示例
-独立版可省略组件名。选项写在组件名之前。
+独立版可省略组件名。选项写在组件名之前。安装和配置更新默认包含 lrzsz。
 1 nginx       2 mysql       3 es（含 Kibana）
 4 redis       5 jdk17       6 rocketmq（需要 Corretto 17）
 7 node_exporter（Prometheus 主机指标）
@@ -1756,12 +2411,12 @@ select_one() {
 
 plan() {
     case $component in
-        nginx) printf 'Nginx 1.30.9  %s  %s / %s / %s  IP_MODE=%s\n' "$NGX_HOME" "$ADMIN_DOMAIN" "$AGENT_DOMAIN" "$H5_DOMAINS" "$IP_MODE" ;;
-        mysql) printf 'MySQL 8.4 LTS  %s:%s  /data/datafile  仅新实例\n' "$MYSQL_BIND" "$MYSQL_PORT" ;;
+        nginx) printf 'Nginx 1.30.9  %s  %s / %s / %s  IP_MODE=%s  /usr/bin/nginx  00:00 日志切割，归档保留 30 天，超期自动删除\n' "$NGX_HOME" "$ADMIN_DOMAIN" "$AGENT_DOMAIN" "$H5_DOMAINS" "$IP_MODE" ;;
+        mysql) printf 'MySQL 8.4 LTS  %s:%s  /data/datafile  root@%s\n' "$MYSQL_BIND" "$MYSQL_PORT" "$MYSQL_ROOT_HOST" ;;
         redis) printf 'Redis 7.2.17  %s:6379  /usr/local/redis  纯缓存\n' "$REDIS_BIND" ;;
         jdk17) printf 'Amazon Corretto JDK 17  /usr/local/java\n' ;;
-        es) printf 'Elasticsearch + Kibana 7.14.0  9200 / 5601  关闭认证 ES_EXPOSE=%s\n' "$ES_EXPOSE" ;;
-        rocketmq) printf 'RocketMQ 5.1.3 + Corretto 17  9876 / 10911 / 10909 / 10912  自动建 Topic=%s\n' "$MQ_AUTO_CREATE" ;;
+        es) printf 'Elasticsearch + Kibana 7.14.0  9200 / 9300 / 5601  堆 4g  无认证 ES_EXPOSE=%s ES_CORS=%s\n' "$ES_EXPOSE" "$ES_CORS" ;;
+        rocketmq) printf 'RocketMQ 5.1.3 + Corretto 17  %s:9876 / 10911 / 10909 / 10912  自动建 Topic=%s\n' "$(rocketmq_namesrv_bind)" "$MQ_AUTO_CREATE" ;;
         node_exporter) printf 'Node Exporter 1.9.1  /usr/local/node_exporter  监听=%s  端口=%s  /metrics\n' "$NODE_EXPORTER_BIND" "$NODE_EXPORTER_PORT" ;;
     esac
 }
@@ -1802,16 +2457,21 @@ CDN_ORIGIN_KEY=
 MYSQL_PORT=32060
 # 两个数据库默认监听全部 IPv4 接口。仅允许应用服务器访问对应 TCP 端口。
 MYSQL_BIND=0.0.0.0
-# MySQL 本机 root 初始密码，12–128 位可见 ASCII，含大小写字母和数字，符号可选，不含空格。
+# % 允许任意可达来源使用 root。只允许受信管理机访问 TCP 32060，限制本机时改为 localhost。
+MYSQL_ROOT_HOST=%
+# MySQL root 初始密码，12–128 位可见 ASCII，含大小写字母和数字，符号可选，不含空格。
 MYSQL_ROOT_PASSWORD=
 REDIS_BIND=0.0.0.0
 # Redis default 初始密码，16–256 位可见 ASCII，不含空格。改此文件不会自动轮换已装服务的密码。
 REDIS_PASSWORD=
-# 1 会开启所有接口的匿名 HTTP 和跨域，必须事先在外部限制来源。
-ES_EXPOSE=0
+# 1 监听所有 IPv4 接口，9200、9300、5601 无认证，必须先在安全组限制来源。
+ES_EXPOSE=1
+# 首次安装是否开启通配跨域。已安装实例保留原有跨域设置。
+ES_CORS=0
 # auto 读取默认路由网卡的本机私网 IPv4，支持手工填写本机私网 IPv4。
 MQ_IP=auto
-MQ_NAMESRV_EXTERNAL=0
+# 1 仅把 NameServer 9876 监听改为全部 IPv4 接口，Broker 仍使用本机私网 IP。
+MQ_NAMESRV_EXTERNAL=1
 MQ_AUTO_CREATE=true
 # 默认监听本机回环和默认网卡的内网 IPv4。仅本机采集可改为 127.0.0.1。
 # 未启用认证，安全组只允许 Prometheus 访问。需要 9112 时改下方端口。
@@ -1824,7 +2484,7 @@ EXAMPLE
             --env)
                 (( $# >= 2 )) && [[ -z $config ]] || die '请用 --env /绝对路径'
                 config=$2; shift 2 ;;
-            --check|--plan|--render|--install|--export-nginx)
+            --check|--plan|--render|--install|--export-nginx|--reconfigure|--tools)
                 (( ! file_mode )) || die '操作模式只能指定一次'
                 file_mode=1; action=${1#--}; shift
                 if [[ $action == export-nginx ]]; then
@@ -1836,6 +2496,13 @@ EXAMPLE
         esac
     done
     if [[ -n $config ]]; then read_config; fi
+    if [[ $action == tools ]]; then
+        [[ -z $selected ]] || die '--tools 不需要组件名'
+        platform
+        component=lrzsz
+        lrzsz_install
+        return
+    fi
     if [[ -z $selected ]]; then
         if [[ $AVAILABLE != *" "* ]]; then selected=$AVAILABLE
         elif [[ -t 0 ]]; then
@@ -1848,14 +2515,36 @@ EXAMPLE
         fi
     fi
     [[ $REQUIRE_DATA_MOUNT == 0 || $REQUIRE_DATA_MOUNT == 1 ]] || die 'REQUIRE_DATA_MOUNT 仅允许 0 或 1'
-    if [[ $action == install || $action == check ]]; then platform; fi
+    if [[ $action == reconfigure ]]; then
+        if [[ $selected == "$AVAILABLE" && $AVAILABLE == *" "* ]]; then selected='nginx es rocketmq mysql'; fi
+        for component in $selected; do
+            case $component in
+                mysql|nginx|es|rocketmq) ;;
+                *) die '--reconfigure 支持 nginx、mysql、es、rocketmq 或 all' ;;
+            esac
+        done
+    fi
+    if [[ $action == install || $action == check || $action == reconfigure ]]; then platform; fi
     # selected 只含 select_one 返回的固定标识，不调用来自参数的任意命令。
-    for component in $selected; do validate_component; done
+    for component in $selected; do
+        if [[ $action == reconfigure ]]; then
+            managed "$component" || die "未找到 $component 安装标记，请只指定用本套脚本装过的组件"
+        fi
+        validate_component
+        if [[ $action == reconfigure && $component == mysql ]]; then mysql_preflight_host; fi
+    done
+    if [[ $action == plan ]]; then printf '%s\n' '公共工具 lrzsz（rz / sz）'; fi
     for component in $selected; do
         case $action in
             export-nginx) export_nginx ;;
             plan) plan ;;
-            render) "${component}_render" ;;
+            render)
+                "${component}_render"
+                if [[ $component == nginx ]]; then nginx_rotation_render; fi ;;
+            reconfigure)
+                audit reconfigure start
+                "${component}_reconfigure"
+                audit reconfigure ok ;;
             check)
                 audit health start
                 "${component}_check"
@@ -1871,6 +2560,10 @@ EXAMPLE
             *) die '未知操作' ;;
         esac
     done
+    if [[ $action == install || $action == reconfigure ]]; then
+        component=lrzsz
+        lrzsz_install
+    fi
 }
 
 main "$@"
