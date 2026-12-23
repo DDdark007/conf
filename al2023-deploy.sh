@@ -164,15 +164,23 @@ check_parent() {
         die "目录需归属 root 且不允许其他用户写入 $path"
 }
 
-# 只有显式 --reconfigure 才备份和替换受管配置，备份目录仅 root 可读。
+# 仅允许显式更新对应的受管配置，备份目录仅 root 可读。
 config_target() {
     case $1 in
+        /usr/local/nginx/conf/vhost/web/admin.conf|/usr/local/nginx/conf/vhost/web/agent.conf|\
+        /usr/local/nginx/conf/vhost/web/h5.conf)
+            [[ $action == update-web-cache && $component == nginx ]] || die '仅允许显式更新站点缓存'
+            check_parent /usr/local/nginx
+            check_parent /usr/local/nginx/conf
+            check_parent /usr/local/nginx/conf/vhost
+            [[ -z $(find "$1" -maxdepth 0 -perm /022 -print) ]] || die "站点配置可被其他账号修改 $1" ;;
         /etc/elasticsearch/elasticsearch.yml|/etc/kibana/kibana.yml|/etc/elasticsearch/jvm.options|\
         /etc/elasticsearch/jvm.options.d/al2023.options|/usr/local/rocketmq/conf/namesrv.conf|\
-        /etc/systemd/system/rocketmq-namesrv.service) ;;
+        /etc/systemd/system/rocketmq-namesrv.service)
+            [[ $action == reconfigure ]] || die '仅允许显式更新受管配置' ;;
         *) die '配置路径不在允许清单' ;;
     esac
-    [[ $action == reconfigure && -f $1 && ! -L $1 && $(realpath -e -- "$1") == "$1" &&
+    [[ -f $1 && ! -L $1 && $(realpath -e -- "$1") == "$1" &&
        $(stat -c %u:%h -- "$1") == 0:1 ]] || die "受管配置路径或属主异常 $1"
     check_parent "${1%/*}"
 }
@@ -651,6 +659,128 @@ map $ip_source $real_ip {
 NGX
 }
 
+# 新装、导出及受管升级共用这一段。H5 沿用站点安全头，Admin 和 Agent 保留 10M 限速。
+nginx_web_cache() {
+    local filter=''
+    case $1 in
+        admin|agent)
+            printf '%s\n' '    add_header_inherit merge;' '    add_header X-Content-Type-Options nosniff always;' ;;
+        h5) filter='/^        limit_rate 10M;$/d' ;;
+        *) die '未知的 Nginx 站点' ;;
+    esac
+    sed "$filter" <<'NGX'
+
+    # WebView 直接访问线上域名。入口和可能同名更新的代码，每次都从网络获取。
+    location ~* \.(?:html?|m?js|css|json|webmanifest|wasm|map)$ {
+        expires off;
+        etag off;
+        if_modified_since off;
+        add_header Cache-Control "no-store" always;
+        limit_rate 10M;
+        try_files $uri =404;
+    }
+    # 图片、字体等允许保存，但每次使用前需验证。代码规则必须排在本规则之前。
+    location ~* (?:^/(?:assets|static)/|\.(?:png|jpe?g|gif|svg|ico|webp|avif|woff2?|ttf|otf|eot)$) {
+        expires off;
+        add_header Cache-Control "no-cache";
+        limit_rate 10M;
+        try_files $uri @missing_asset;
+    }
+    location @missing_asset {
+        add_header Cache-Control "no-store" always;
+        return 404;
+    }
+    # SPA 深层路由仍回到首页。API 和 WS 继续走原有的精确匹配或 ^~ 前缀。
+NGX
+}
+
+# 仅替换上一版静态规则，其他行按原字节保留。新配置先写到安装器私有工作目录。
+nginx_stage_web_cache() {
+    local path=$1 site=$2
+    nginx_web_cache "$site" > "$WORK/$site.cache"
+    python3 -I - "$path" "$WORK" > "$WORK/$site.conf" <<'PY' || die "无法安全匹配旧版缓存规则，保留全部站点配置 $path"
+import hashlib
+from pathlib import Path
+import re
+import sys
+
+path, work = map(Path, sys.argv[1:])
+site = path.stem
+data = path.read_bytes()
+rules = (work / f"{site}.cache").read_bytes()
+anchor = b"    location / {\n"
+if site not in ("admin", "agent", "h5") or not rules or data.count(anchor) != 1:
+    sys.exit(1)
+prefix, _, tail = data.partition(anchor)
+if prefix.endswith(rules):
+    sys.exit(0)
+
+# 已发布模板从首页 location 到 SPA location 之前的原始内容（含 H5 分隔空行）。
+legacy = ("45a45e164e00f11dd268ac5e4cf0f7621cfc1c449f093881f8a9815a0572d21b" if site == "h5"
+          else "17919ab6dc35b559e350724affe16bbdd37cef8d1d394e2379c14f80a85ea4d3")
+start = prefix.find(b"    location = /index.html {") - int(site == "h5")
+if start < 0 or hashlib.sha256(prefix[start:]).hexdigest() != legacy:
+    sys.exit(1)
+other = prefix[:start] + anchor + tail
+# 自定义 location 可能比新正则优先。遇到其他路由结构时保留原文件，避免错误接管。
+locations = [b"location / {", b"location ^~ /prod-api/ {"]
+if site == "h5":
+    locations[1:1] = [b"location = /prod-api/ws {", b"location ^~ /prod-api/ws/ {"]
+if [line.strip() for line in other.splitlines() if re.match(rb"\s*location\s", line)] != locations:
+    sys.exit(1)
+if re.search(rb"(?im)^[ \t]*(?:expires\s|add_header\s+Cache-Control\s)", other):
+    sys.exit(1)
+if site != "h5" and re.search(rb"(?im)^[ \t]*(?:add_header_inherit\s|add_header\s+X-Content-Type-Options\s)", other):
+    sys.exit(1)
+sys.stdout.buffer.write(prefix[:start] + rules + anchor + tail)
+PY
+}
+
+nginx_update_web_cache() {
+    local site path applied=0 failed=0 reload=0
+    local -a changes=()
+    audit nginx_web_cache start
+    nginx_service_check
+    for site in admin agent h5; do
+        path="$NGX_HOME/conf/vhost/web/$site.conf"
+        config_target "$path"
+        nginx_stage_web_cache "$path" "$site"
+        if [[ -s $WORK/$site.conf ]]; then changes+=("$path"); fi
+    done
+    if (( ! ${#changes[@]} )); then
+        audit nginx_web_cache skip
+        return 0
+    fi
+    for path in "${changes[@]}"; do backup_config "$path"; done
+    for path in "${changes[@]}"; do
+        if ! replace_config "$path"; then failed=1; break; fi
+        applied=$((applied+1))
+        audit "nginx_cache_${path##*/}" ok
+    done
+    if (( ! failed )) && (nginx_config_test); then
+        reload=1
+        if systemctl reload nginx.service && nginx_ready; then
+            audit nginx_web_cache ok
+            return 0
+        fi
+    fi
+    # 配置检查、替换或重载出错时，逐个恢复本次已写入的文件。
+    failed=0
+    while (( applied > 0 )); do
+        applied=$((applied-1))
+        restore_config "${changes[applied]}" || failed=1
+    done
+    if (( reload && ! failed )); then
+        (nginx_config_test) && systemctl reload nginx.service && nginx_ready || failed=1
+    fi
+    if (( failed )); then
+        audit nginx_web_cache_rollback error
+        die "站点缓存回滚未完成，请核查备份 $BACKUP_DIR"
+    fi
+    audit nginx_web_cache_rollback ok
+    die '站点缓存更新失败，已恢复原配置'
+}
+
 nginx_write_conf() {
     local conf=$1 site domain
     nginx_validate
@@ -839,8 +969,8 @@ NGX
             printf '    charset utf-8;\n    access_log logs/%s.log access;\n' "$site"
             printf '    root /usr/local/nginx/data/prod-%s-web/dist;\n' "$site"
             if [[ $site == admin ]]; then printf '%s\n' '    if ($deny_ua) { return 444; }'; fi
+            nginx_web_cache "$site"
             cat <<'NGX'
-    location = /index.html { try_files $uri =404; }
     location / {
         index index.html index.htm index.php pc.html;
         try_files $uri $uri/ /index.html;
@@ -884,18 +1014,9 @@ server {
     add_header X-Frame-Options SAMEORIGIN always;
     add_header X-Robots-Tag "noindex, nofollow, noarchive" always;
     root /usr/local/nginx/data/prod-h5-web/dist;
-
-    location = /index.html {
-        expires off;
-        add_header Cache-Control "no-store, no-cache, must-revalidate, max-age=0" always;
-        add_header Pragma "no-cache" always;
-        add_header Expires "0" always;
-        try_files $uri =404;
-    }
-    location ~* \.(js|css|png|jpg|jpeg|gif|svg|ico|woff|woff2|ttf|eot|map)$ {
-        add_header Cache-Control "public, max-age=2592000";
-        try_files $uri =404;
-    }
+NGX
+    nginx_web_cache h5 >> "$conf/vhost/web/h5.conf"
+    cat >> "$conf/vhost/web/h5.conf" <<'NGX'
     location / {
         try_files $uri $uri/ /index.html;
     }
@@ -1238,6 +1359,7 @@ nginx_install() {
         nginx_service_check
         nginx_command_install
         nginx_rotation_install
+        printf '%s\n' '保留现有站点配置。若要升级旧版 WebView 缓存规则，请使用 --update-web-cache。'
         audit nginx_existing skip
         return 0
     fi
@@ -2377,6 +2499,7 @@ Amazon Linux 2023 · x86_64 · kernel 6.18
   sudo bash al2023-deploy.sh --check nginx          # 实机健康检查
   sudo bash al2023-deploy.sh --reconfigure all      # 更新已受管的 Nginx、ES、MQ、MySQL
   sudo bash al2023-deploy.sh --reconfigure nginx    # 补命令软链，更新午夜切割及 30 天清理规则
+  sudo bash al2023-deploy.sh --update-web-cache     # 仅升级已有三个站点的 WebView 静态缓存规则
   sudo bash al2023-deploy.sh --tools                # 仅补装 rz、sz
   bash al2023-deploy.sh --plan all                  # 查看计划，不安装
   bash al2023-deploy.sh --render es                 # 查看配置样例，不输出凭据
@@ -2411,7 +2534,7 @@ select_one() {
 
 plan() {
     case $component in
-        nginx) printf 'Nginx 1.30.9  %s  %s / %s / %s  IP_MODE=%s  /usr/bin/nginx  00:00 日志切割，归档保留 30 天，超期自动删除\n' "$NGX_HOME" "$ADMIN_DOMAIN" "$AGENT_DOMAIN" "$H5_DOMAINS" "$IP_MODE" ;;
+        nginx) printf 'Nginx 1.30.9  %s  %s / %s / %s  IP_MODE=%s  /usr/bin/nginx  三站 WebView 缓存优化  00:00 日志切割，归档保留 30 天，超期自动删除\n' "$NGX_HOME" "$ADMIN_DOMAIN" "$AGENT_DOMAIN" "$H5_DOMAINS" "$IP_MODE" ;;
         mysql) printf 'MySQL 8.4 LTS  %s:%s  /data/datafile  root@%s\n' "$MYSQL_BIND" "$MYSQL_PORT" "$MYSQL_ROOT_HOST" ;;
         redis) printf 'Redis 7.2.17  %s:6379  /usr/local/redis  纯缓存\n' "$REDIS_BIND" ;;
         jdk17) printf 'Amazon Corretto JDK 17  /usr/local/java\n' ;;
@@ -2484,7 +2607,7 @@ EXAMPLE
             --env)
                 (( $# >= 2 )) && [[ -z $config ]] || die '请用 --env /绝对路径'
                 config=$2; shift 2 ;;
-            --check|--plan|--render|--install|--export-nginx|--reconfigure|--tools)
+            --check|--plan|--render|--install|--export-nginx|--reconfigure|--tools|--update-web-cache)
                 (( ! file_mode )) || die '操作模式只能指定一次'
                 file_mode=1; action=${1#--}; shift
                 if [[ $action == export-nginx ]]; then
@@ -2496,6 +2619,15 @@ EXAMPLE
         esac
     done
     if [[ -n $config ]]; then read_config; fi
+    if [[ $action == update-web-cache ]]; then
+        [[ -z $selected || $selected == nginx ]] || die '--update-web-cache 仅适用于 nginx'
+        select_one nginx
+        platform
+        component=nginx
+        managed nginx || die '未找到本套脚本的 Nginx 安装记录，保留站点配置'
+        nginx_update_web_cache
+        return
+    fi
     if [[ $action == tools ]]; then
         [[ -z $selected ]] || die '--tools 不需要组件名'
         platform
